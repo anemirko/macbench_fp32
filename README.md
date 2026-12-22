@@ -28,19 +28,26 @@ make clean                  # remove the local executable
 
 ## Example measurements
 
-Both runs used 8192 × 8192 FP32 matrices, ten timed samples per backend and
+Both v1.0 runs used 8192 × 8192 FP32 matrices, ten timed samples per backend and
 automatic partition selection. Values are median GFLOPS except the sustained
 column. Each row comes from a single run on that machine.
 
 | Chip | Metal | Accelerate | Hybrid | Hybrid sustained | Partition | CPU share | Speedup |
 | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: |
-| M1 Pro | 4013.26 | 1467.98 | 5315.14 | 5315.51 | Columns | 26.56% | 1.32× |
+| M1 Pro | 4008.01 | 1470.22 | 5356.86 | 5334.40 | Columns | 27.34% | 1.34× |
 | M4 | 2748.56 | 1708.84 | 3781.75 | 3777.43 | K | 25.00% | 1.38× |
 
-The M1 Pro result was recorded with [69a950c](https://github.com/anemirko/macbench_fp32/commit/69a950c)
-before the v1.0 tuning changes. The M4 result uses the v1.0 build. A separate
-100-sample M1 Pro run at the same fixed split sustained 5264.91 GFLOPS.
-To repeat that workload without a search, run
+On M1 Pro, selection took 17.08 seconds. The CPU computed 2240 columns
+and the GPU computed 5952. The median concurrent fraction was 99.37%.
+The CPU finished 0.45 ms earlier than the GPU at the median.
+Hybrid efficiency reached 97.78%. To reproduce the selected split, run
+
+```sh
+./macbench_fp32 8192 10 --backend hybrid --partition columns --cpu-share 0.2734375
+```
+
+An earlier 100-sample M1 Pro run on [69a950c](https://github.com/anemirko/macbench_fp32/commit/69a950c)
+sustained 5264.91 GFLOPS with 2176 CPU columns. Its command was
 
 ```sh
 ./macbench_fp32 8192 100 --backend hybrid --partition columns --cpu-share 0.265625
