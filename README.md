@@ -26,8 +26,40 @@ default 4096, and timed iterations, default 5), with optional backend flags:
 
 Use `--help` to see available options. Hybrid and all default to automatic
 tuning. For fixed partitioning, supply a CPU fraction strictly between 0 and 1.
-The fraction is rounded to a whole number of output rows, with at least one
-row per backend. Hybrid therefore requires a dimension of at least 2.
+The CPU fraction is rounded to a whole number of elements along the
+selected axis, with at least one element per backend. Hybrid requires n ≥ 2.
+
+### Hybrid partitions
+
+Use `--partition` with `--backend hybrid` or `--backend all`.
+
+```bash
+./macbench_fp32 8192 10 --backend hybrid --partition rows
+./macbench_fp32 8192 10 --backend hybrid --partition columns
+./macbench_fp32 8192 10 --backend hybrid --partition k --diagnose
+./macbench_fp32 8192 10 --backend all --partition auto --diagnose
+./macbench_fp32 8192 10 --backend hybrid --partition auto --cpu-share 0.21875
+```
+
+| Partition | GPU prefix and CPU suffix | Output |
+| --- | --- | --- |
+| `rows` (default) | Split A along its rows and share B | Disjoint rows of C |
+| `columns` | Share A and split B along its columns | Disjoint columns of C |
+| `k` | Split A along columns and B along matching rows | Sum two full partial products |
+
+With `auto`, the benchmark tunes each axis separately or applies the
+requested fixed share to all three. It rotates the three finalists through
+three rounds, each with one warm-up and three timed products per finalist.
+It verifies every block and selects the lowest median wall time across nine
+samples per axis. The requested benchmark iterations run separately for
+the winner. Use a fixed share to compare geometries without a share search.
+
+Split-K uses one additional FP32 matrix (256 MiB at n = 8192), also allocated
+during automatic selection. Once both products finish, Accelerate adds the
+CPU result into C. Every split-K wall time includes this reduction, including
+during tuning. Useful work stays at 2n³ operations. The reported reduction
+time is part of uncovered time. Active rates and matched-slice diagnostics
+measure the individual multiplications before the addition.
 
 ### Execution and tuning
 
@@ -36,19 +68,16 @@ MPSMatrixMultiplication, while Accelerate uses `cblas_sgemm` and its
 hardware-optimized implementation (which can use AMX on Apple Silicon).
 Accelerate controls its internal choice of execution units.
 
-In hybrid mode, the GPU calculates the first group of output rows while
-Accelerate calculates the remaining rows on the calling thread. Their input
-and output matrices share Metal buffers in unified memory. Each engine writes
-its own output rows, with the row stride aligned to 128 bytes. No intermediate
-matrix copies or reduction are required. The benchmark waits for both engines
-before recording a completed iteration.
+Metal runs asynchronously while the calling thread executes SGEMM.
+Both engines use the original padded leading dimension and shared input
+buffers. The benchmark waits for both engines before completing each product.
 
 The default tuner starts with three hybrid probes. It estimates a balanced
-split from simultaneous row rates, then checks progressively smaller
+split from simultaneous processing rates, then checks progressively smaller
 neighborhoods around that estimate. For n ≥ 512 it probes multiples of 64
-rows. It tries up to 12 distinct splits, with one warm-up and three samples
+along the chosen axis. It tries up to 12 distinct splits, with one warm-up and three samples
 per split. Up to two finalists receive one warm-up and five more samples
-each. The lowest retest median wins. The full search uses up to 60 products.
+each. The lowest retest median wins. The full search uses up to 60 products per axis.
 Use `--sweep` for the wider percentage and alignment search with up to three
 finalists. A fixed share skips both searches.
 
@@ -113,7 +142,7 @@ work and use the requested iteration count.
   double-precision dot products. All entries are checked for n ≤ 32, with
   sampled rows and columns (including partition boundaries) for larger matrices.
   Each block starts with an invalidated output. A separate final check flips
-  the first column of B and restores it afterward.
+  the first column of B (both edge columns for column splits) and restores B afterward.
   Verification is outside timed sections and failures return a nonzero exit code.
 
 Three 8192 × 8192 FP32 matrices require about 768 MiB of matrix storage.

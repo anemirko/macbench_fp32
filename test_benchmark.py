@@ -43,6 +43,41 @@ class BenchmarkTests(unittest.TestCase):
                     self.assertEqual(cpu + gpu, size)
                     self.assertGreater(min(cpu, gpu), 0)
 
+    def test_partition_boundaries(self):
+        for axis in ("rows", "columns", "k"):
+            for size in (2, 17, 32, 33, 513):
+                for share in ("0.0001", "0.25", "0.9999"):
+                    with self.subTest(axis=axis, size=size, share=share):
+                        output = self.benchmark(size, 2, "--backend", "hybrid",
+                                                "--partition", axis, "--cpu-share", share)
+                        self.assertIn("Selected partition: " + axis, output)
+                        self.assertEqual("Median K reduction:" in output, axis == "k")
+                        self.assertNotIn("AUTO-TUNING", output)
+
+    def test_auto_partition(self):
+        for mode in (("--cpu-share", "0.25"), ("--auto-tune",)):
+            output = self.benchmark(33, 2, "--backend", "all", "--partition", "auto",
+                                    "--diagnose", *mode)
+            self.assertEqual(output.count("=== HYBRID AUTO-TUNING ==="), 3 if len(mode) == 1 else 0)
+            candidates = re.findall(r"Partition (\w+), CPU/GPU (\d+)/(\d+):", output)
+            self.assertIn("Median K reduction:", output)
+            self.assertEqual([a for a, _, _ in candidates], ["rows", "columns", "k"])
+            if len(mode) == 2:
+                self.assertTrue(all((c, g) == ("8", "25") for _, c, g in candidates))
+            self.assertIn("MATCHED SLICE DIAGNOSTICS", output)
+
+    def test_partition_diagnostics(self):
+        for axis in ("columns", "k"):
+            output = self.benchmark(65, 3, "--backend", "hybrid", "--partition", axis,
+                                    "--cpu-share", "0.25", "--diagnose")
+            self.assertIn(f"CPU (16 {axis})", output)
+            self.assertIn(f"GPU (49 {axis})", output)
+
+    def test_invalid_partition(self):
+        for args in (["--backend", "metal", "--partition", "rows"],
+                     ["--backend", "hybrid", "--partition", "unknown"]):
+            self.assertNotEqual(subprocess.run([BINARY, *args], capture_output=True).returncode, 0)
+
     def test_diagnostics(self):
         output = self.benchmark(513, 4, "--backend", "all", "--diagnose")
         splits, products = map(int, re.search(r"Tuning: (\d+) splits, (\d+) products", output).groups())
