@@ -46,7 +46,9 @@ Their median throughputs provide an initial CPU share estimate and the
 efficiency baseline. The hybrid backend executes only hybrid multiplications.
 The tuner measures a 10% increment sweep, 5% and 95% shares, and the extreme
 nonzero shares. It refines the fastest split with steps down to 1% and nearby
-64-row-aligned splits for larger matrices. In all mode it also measures
+64-row-aligned splits for larger matrices. It also estimates a balanced split
+from the measured CPU and GPU execution durations, tests nearby aligned
+candidates, and recenters the search when a new candidate wins. In all mode it also measures
 the initial CPU share estimate. Each candidate has one warm-up and three
 timed iterations. The three fastest candidates are rechecked with five
 timed iterations each, and the lowest median elapsed time wins. The selected split is

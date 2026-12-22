@@ -435,6 +435,8 @@ static bool tune(Matrices& data, double estimated_share, int& best_rows) {
     struct Candidate {
         int rows;
         double elapsed;
+        double cpu_elapsed;
+        double gpu_elapsed;
     };
     set<int> tried;
     vector<Candidate> candidates;
@@ -454,13 +456,15 @@ static bool tune(Matrices& data, double estimated_share, int& best_rows) {
                 if (timing.gpu_timestamps) gpu_times.push_back(timing.gpu);
             }
             double time = median(times);
+            double cpu_time = median(cpu_times);
+            double gpu_time = gpu_times.size() == times.size() ? median(gpu_times) : 0;
             cout << "  CPU rows " << rows << " (" << 100.0 * rows / data.n
                  << "%): " << time * 1000 << " ms median, CPU "
-                 << median(cpu_times) * 1000 << " ms";
-            if (gpu_times.size() == times.size())
-                cout << ", GPU " << median(gpu_times) * 1000 << " ms";
+                 << cpu_time * 1000 << " ms";
+            if (gpu_time > 0)
+                cout << ", GPU " << gpu_time * 1000 << " ms";
             cout << "\n";
-            candidates.push_back({rows, time});
+            candidates.push_back({rows, time, cpu_time, gpu_time});
             return true;
         }
     };
@@ -488,13 +492,31 @@ static bool tune(Matrices& data, double estimated_share, int& best_rows) {
     }
     rank();
 
-    // Rectangular GEMMs may benefit from complete row tiles. Compare nearby
-    // multiples of 64 rows with the empirically selected unaligned split.
+    // Rectangular GEMMs may benefit from complete row tiles. Search around
+    // both the measured winner and the split predicted to balance its two
+    // execution durations. Recenter when a boundary candidate wins.
     if (data.n >= 512) {
-        int center = candidates.front().rows;
-        int aligned = static_cast<int>(lround(center / 64.0)) * 64;
-        for (int delta : {-64, 0, 64}) {
-            if (!measure(aligned + delta, 3)) return false;
+        auto probe_aligned = [&](int rows) {
+            int aligned = static_cast<int>(lround(rows / 64.0)) * 64;
+            for (int delta : {-64, 0, 64}) {
+                if (!measure(aligned + delta, 3)) return false;
+            }
+            return true;
+        };
+        cout << "Refining aligned and balanced splits:\n";
+        for (int pass = 0; pass < 4; ++pass) {
+            Candidate current = candidates.front();
+            if (!probe_aligned(current.rows)) return false;
+            if (current.cpu_elapsed > 0 && current.gpu_elapsed > 0) {
+                double cpu_rate = current.rows / current.cpu_elapsed;
+                double gpu_rate = (data.n - current.rows) / current.gpu_elapsed;
+                int balanced = share_to_rows(data.n, cpu_rate / (cpu_rate + gpu_rate));
+                cout << "  Duration-balanced estimate: " << balanced << " CPU rows ("
+                     << 100.0 * balanced / data.n << "%)\n";
+                if (!probe_aligned(balanced)) return false;
+            }
+            rank();
+            if (candidates.front().rows == current.rows) break;
         }
     }
     rank();
