@@ -1,9 +1,8 @@
 # Refactoring plan for macbench_fp32
 
-Baseline commit `3f3cdcd`. Sections 1–4 describe the first implementation and its acceptance criteria.
-Section 5 lists follow-up experiments. The current tuner uses hybrid probes
-in both modes and retests finalists in reverse rank order. The wider sweep
-is available for comparison. M1 Pro validation is pending. Keep project documentation in English.
+Historical plan based on commit `3f3cdcd`. The first implementation and
+partition experiments were tested on M1 Pro and M4. For v1.0 commands,
+tuning limits and measured results, see the [README](README.md).
 
 ## Goal and constraints
 

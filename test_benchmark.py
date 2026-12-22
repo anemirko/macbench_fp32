@@ -12,7 +12,7 @@ BINARY = Path(__file__).resolve().with_name("macbench_fp32")
 class BenchmarkTests(unittest.TestCase):
     def benchmark(self, size, iterations, *options):
         process = subprocess.run(
-            [BINARY, str(size), str(iterations), *options],
+            [BINARY, str(size), str(iterations), "--verbose", *options],
             text=True, capture_output=True, check=False,
         )
         self.assertEqual(process.returncode, 0, process.stderr)
@@ -23,6 +23,26 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(output.count("  Iteration "), iterations * modes)
         self.assertEqual(output.count("Loop GFLOPS:"), modes)
         return output
+
+    def test_compact_summary(self):
+        output = subprocess.check_output(
+            [BINARY, "33", "4", "--backend", "all", "--partition", "auto"], text=True
+        )
+        self.assertEqual(output.count("Verification: PASS"), 1)
+        self.assertNotIn("Iteration ", output)
+        self.assertNotIn("Round ", output)
+        self.assertIn("Hybrid efficiency:", output)
+        self.assertIn("Sustained GFLOPS", output)
+        for backend in ("METAL", "ACCELERATE", "HYBRID"):
+            self.assertRegex(output, rf"(?m)^{backend}\s+\d")
+
+    def test_version(self):
+        self.assertEqual(subprocess.check_output([BINARY, "--version"], text=True).strip(),
+                         "macbench_fp32 v1.0")
+
+    def test_sweep(self):
+        output = self.benchmark(33, 2, "--backend", "hybrid", "--sweep")
+        self.assertIn("Retesting fastest splits (5 iterations each)", output)
 
     def test_timer_resolution(self):
         output = self.benchmark(1, 10000, "--backend", "accelerate")
@@ -81,8 +101,8 @@ class BenchmarkTests(unittest.TestCase):
     def test_diagnostics(self):
         output = self.benchmark(513, 4, "--backend", "all", "--diagnose")
         splits, products = map(int, re.search(r"Tuning: (\d+) splits, (\d+) products", output).groups())
-        self.assertLessEqual(splits, 12)
-        self.assertLessEqual(products, 60)
+        self.assertLessEqual(splits, 8)
+        self.assertLessEqual(products, 24)
         self.assertIn("MATCHED SLICE DIAGNOSTICS", output)
         self.assertIn("Hybrid efficiency:", output)
 
