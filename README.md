@@ -44,10 +44,12 @@ before recording a completed iteration.
 The all backend runs the GPU and CPU independently first using the same inputs.
 Their median throughputs provide an initial CPU share estimate and the
 efficiency baseline. The hybrid backend executes only hybrid multiplications.
-The tuner measures a 10% increment sweep and additional candidates around the
-fastest measured split, including the extreme nonzero shares. In all mode it
-also measures the initial CPU share estimate. Each candidate has one warm-up and three timed
-iterations, and the lowest median elapsed time wins. The selected split is
+The tuner measures a 10% increment sweep, 5% and 95% shares, and the extreme
+nonzero shares. It refines the fastest split with steps down to 1% and nearby
+64-row-aligned splits for larger matrices. In all mode it also measures
+the initial CPU share estimate. Each candidate has one warm-up and three
+timed iterations. The three fastest candidates are rechecked with five
+timed iterations each, and the lowest median elapsed time wins. The selected split is
 warmed up and measured independently for the requested iteration count.
 Tuning times are excluded from final results. For a fixed share, the sweep
 is skipped.
@@ -70,6 +72,13 @@ is skipped.
 - Execution overlap is the intersection of the SGEMM call interval and Metal's
   GPU execution interval, using host mach time. The percentage is relative to
   the shorter interval. Missing GPU timestamps are reported as unavailable.
+- CPU and GPU active GFLOPS divide each engine's operation count by its own
+  median execution duration. Their aggregate contributions instead divide
+  the respective operation counts by the median end-to-end wall time, so
+  the contributions sum to the measured hybrid GFLOPS. In all mode, the
+  active throughput ratios also show how each engine's speed changes during
+  concurrent execution. Changes can reflect rectangular GEMM shapes and
+  shared system resources.
 - Correctness is checked after warm-up and after timed iterations against
   double-precision dot products. All entries are checked for n ≤ 32, with
   sampled rows and columns (including partition boundaries) for larger matrices.

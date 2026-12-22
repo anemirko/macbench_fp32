@@ -331,6 +331,8 @@ static double median(vector<double> values) {
 struct Result {
     double median_gflops = 0;
     double sustained_gflops = 0;
+    double cpu_active_gflops = 0;
+    double gpu_active_gflops = 0;
     double cpu_share = 0;
     double variation = 0;
     double overlap_percent = 0;
@@ -350,7 +352,7 @@ static bool benchmark(Matrices& data, int cpu_rows, int iterations,
         if (!multiplication.run(warmup)) return false;
         if (!verify(data, cpu_rows)) return false;
 
-        vector<double> times, overlaps, overlap_ms;
+        vector<double> times, cpu_times, gpu_times, overlaps, overlap_ms;
         const double gflop = 2.0 * data.n * data.n * data.n / 1e9;
         cout << "\nBenchmarking (" << iterations << " iterations):\n";
         cout << "========================================\n";
@@ -358,6 +360,8 @@ static bool benchmark(Matrices& data, int cpu_rows, int iterations,
             Timing timing;
             if (!multiplication.run(timing)) return false;
             times.push_back(timing.elapsed);
+            if (cpu_rows > 0) cpu_times.push_back(timing.cpu);
+            if (timing.gpu_timestamps) gpu_times.push_back(timing.gpu);
             cout << "  Iteration " << i + 1 << ": " << timing.elapsed * 1000
                  << " ms (" << gflop / timing.elapsed << " GFLOPS)";
             if (cpu_rows > 0 && cpu_rows < data.n && timing.gpu_timestamps) {
@@ -381,6 +385,10 @@ static bool benchmark(Matrices& data, int cpu_rows, int iterations,
         result.variation = 100 * sqrt(variance / iterations) / mean;
         result.median_gflops = gflop / median_time;
         result.sustained_gflops = gflop * iterations / total_time;
+        if (!cpu_times.empty())
+            result.cpu_active_gflops = gflop * result.cpu_share / median(cpu_times);
+        if (gpu_times.size() == times.size())
+            result.gpu_active_gflops = gflop * (1 - result.cpu_share) / median(gpu_times);
 
         cout << "\n=== RESULTS ===\n"
              << "Best time:    " << best_time * 1000 << " ms\n"
@@ -392,7 +400,16 @@ static bool benchmark(Matrices& data, int cpu_rows, int iterations,
              << "Time coefficient of variation: " << result.variation << "%\n"
              << "First/last GFLOPS: " << gflop / times.front()
              << " / " << gflop / times.back() << "\n";
+        if (result.cpu_active_gflops > 0)
+            cout << "CPU active GFLOPS: " << result.cpu_active_gflops
+                 << " (median " << median(cpu_times) * 1000 << " ms)\n";
+        if (result.gpu_active_gflops > 0)
+            cout << "GPU active GFLOPS: " << result.gpu_active_gflops
+                 << " (median " << median(gpu_times) * 1000 << " ms)\n";
         if (cpu_rows > 0 && cpu_rows < data.n) {
+            cout << "CPU/GPU contribution to aggregate median GFLOPS: "
+                 << result.median_gflops * result.cpu_share << " / "
+                 << result.median_gflops * (1 - result.cpu_share) << "\n";
             result.overlap_available = overlaps.size() == times.size();
             if (result.overlap_available) {
                 result.overlap_percent = median(overlaps);
@@ -415,42 +432,83 @@ static bool tune(Matrices& data, double estimated_share, int& best_rows) {
     if (estimated_share > 0) {
         cout << "Isolated-throughput estimate: " << estimated_share * 100 << "% CPU\n";
     }
+    struct Candidate {
+        int rows;
+        double elapsed;
+    };
     set<int> tried;
-    double best_time = numeric_limits<double>::infinity();
-    auto measure = [&](int rows) {
-        if (!tried.insert(rows).second) return true;
+    vector<Candidate> candidates;
+    auto measure = [&](int rows, int samples, bool retest = false) {
+        rows = clamp(rows, 1, data.n - 1);
+        if (!retest && !tried.insert(rows).second) return true;
         @autoreleasepool {
             Multiplication multiplication(data, rows);
             Timing warmup;
             if (!multiplication.run(warmup)) return false;
-            vector<double> times;
-            for (int i = 0; i < 3; ++i) {
+            vector<double> times, cpu_times, gpu_times;
+            for (int i = 0; i < samples; ++i) {
                 Timing timing;
                 if (!multiplication.run(timing)) return false;
                 times.push_back(timing.elapsed);
+                cpu_times.push_back(timing.cpu);
+                if (timing.gpu_timestamps) gpu_times.push_back(timing.gpu);
             }
             double time = median(times);
             cout << "  CPU rows " << rows << " (" << 100.0 * rows / data.n
-                 << "%): " << time * 1000 << " ms median\n";
-            if (time < best_time) {
-                best_time = time;
-                best_rows = rows;
-            }
+                 << "%): " << time * 1000 << " ms median, CPU "
+                 << median(cpu_times) * 1000 << " ms";
+            if (gpu_times.size() == times.size())
+                cout << ", GPU " << median(gpu_times) * 1000 << " ms";
+            cout << "\n";
+            candidates.push_back({rows, time});
             return true;
         }
     };
+    auto rank = [&] {
+        sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+            return a.elapsed < b.elapsed;
+        });
+    };
 
-    if (estimated_share > 0 && !measure(share_to_rows(data.n, estimated_share))) return false;
+    if (estimated_share > 0 && !measure(share_to_rows(data.n, estimated_share), 3)) return false;
     for (int percent = 10; percent <= 90; percent += 10) {
-        if (!measure(share_to_rows(data.n, percent / 100.0))) return false;
+        if (!measure(share_to_rows(data.n, percent / 100.0), 3)) return false;
     }
-    // Refine around the best measured split, keeping both engines active.
-    int coarse_best = best_rows;
-    for (int delta : {-8, -4, -2, 2, 4, 8}) {
+    for (double share : {0.05, 0.95}) {
+        if (!measure(share_to_rows(data.n, share), 3)) return false;
+    }
+    if (!measure(1, 3) || !measure(data.n - 1, 3)) return false;
+    rank();
+
+    // Refine around the coarse winner at finer percentage increments.
+    int coarse_best = candidates.front().rows;
+    for (int delta : {-8, -4, -2, -1, 1, 2, 4, 8}) {
         double share = static_cast<double>(coarse_best) / data.n + delta / 100.0;
-        if (!measure(share_to_rows(data.n, share))) return false;
+        if (!measure(share_to_rows(data.n, share), 3)) return false;
     }
-    if (!measure(1) || !measure(data.n - 1)) return false;
+    rank();
+
+    // Rectangular GEMMs may benefit from complete row tiles. Compare nearby
+    // multiples of 64 rows with the empirically selected unaligned split.
+    if (data.n >= 512) {
+        int center = candidates.front().rows;
+        int aligned = static_cast<int>(lround(center / 64.0)) * 64;
+        for (int delta : {-64, 0, 64}) {
+            if (!measure(aligned + delta, 3)) return false;
+        }
+    }
+    rank();
+
+    // Recheck the fastest candidates with more samples after the sweep.
+    // Reverse their order to reduce the bias of always measuring the winner first.
+    vector<Candidate> finalists(candidates.begin(), candidates.begin() + min<size_t>(3, candidates.size()));
+    candidates.clear();
+    cout << "Retesting fastest splits (5 iterations each):\n";
+    for (auto candidate = finalists.rbegin(); candidate != finalists.rend(); ++candidate) {
+        if (!measure(candidate->rows, 5, true)) return false;
+    }
+    rank();
+    best_rows = candidates.front().rows;
     cout << "Best measured split: " << best_rows << "/" << data.n - best_rows
          << " CPU/GPU rows (" << 100.0 * best_rows / data.n << "% CPU)\n";
     return true;
@@ -511,6 +569,12 @@ int main(int argc, char** argv) {
                  << "Hybrid efficiency: " << 100 * hybrid.median_gflops / ideal_sum << "%\n"
                  << "Hybrid speedup over fastest isolated backend: "
                  << hybrid.median_gflops / max(gpu.median_gflops, cpu.median_gflops) << "x\n";
+            if (cpu.cpu_active_gflops > 0 && hybrid.cpu_active_gflops > 0)
+                cout << "Hybrid CPU active throughput vs isolated: "
+                     << 100 * hybrid.cpu_active_gflops / cpu.cpu_active_gflops << "%\n";
+            if (gpu.gpu_active_gflops > 0 && hybrid.gpu_active_gflops > 0)
+                cout << "Hybrid GPU active throughput vs isolated: "
+                     << 100 * hybrid.gpu_active_gflops / gpu.gpu_active_gflops << "%\n";
             return 0;
         } catch (const exception& error) {
             cerr << "Benchmark failed: " << error.what() << "\n";
