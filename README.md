@@ -154,7 +154,8 @@ move. Invalid GPU timestamps skip a sample. The window resets after a move.
 
 Every change appears in the report with the completed product number,
 old and new CPU/GPU counts, pre-change medians, imbalance, estimated
-GFLOPS and measured overhead. Logs are buffered until measurement ends.
+GFLOPS and measured overhead. Verbose mode flushes each iteration, tuning result and change immediately,
+including when stdout is redirected. Compact mode lists changes at the end.
 The controller reuses shared buffers and caches MPS objects by split.
 A new shape may still incur first-use costs. The window can lag sudden
 changes, and equal execution times can still yield lower overall throughput
