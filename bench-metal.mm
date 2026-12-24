@@ -1,3 +1,4 @@
+#include "adaptive.h"
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -5,7 +6,9 @@
 #include <iostream>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -34,6 +37,8 @@ static const char* axis_name(Axis axis) {
 }
 
 struct Options {
+    bool adaptive = false;
+    AdaptiveConfig balance;
     Axis axis = Axis::Rows;
     int n = 4096;
     int iterations = 5;
@@ -64,15 +69,22 @@ static void usage(const char* program) {
          << "  --version        Print the benchmark version\n\n"
          << "Hybrid and all:\n"
          << "  --partition rows|columns|k|auto\n"
-         << "  --cpu-share F    Fix the CPU fraction (0 < F < 1)\n"
+         << "  --cpu-share F    Set the CPU fraction (0 < F < 1)\n"
          << "  --auto-tune      Search for a CPU fraction (default)\n"
          << "  --sweep          Use a wider search instead\n"
-         << "  --diagnose       Compare identical slices alone and together\n";
+         << "  --diagnose       Compare identical slices alone and together\n"
+         << "  --adaptive       Adjust the split between products (default axis: auto)\n"
+         << "  --adaptive-threshold F   Imbalance trigger [0,1], default 0.03\n"
+         << "  --adaptive-window N      Valid samples (2-50), default 50\n"
+         << "  --adaptive-max-interval N  Maximum check interval, default 64\n"
+         << "  --adaptive-max-step F    Fraction per update (0,1], default 0.05\n"
+         << "  --adaptive-smoothing F   Fraction of correction (0,1], default 0.5\n";
 }
 
 static bool parse_options(int argc, char** argv, Options& options) {
     int positional = 0;
     bool partition_given = false;
+    bool adaptive_parameters = false;
     for (int i = 1; i < argc; ++i) {
         string arg = argv[i];
         if (arg == "--backend" && i + 1 < argc) {
@@ -96,6 +108,27 @@ static bool parse_options(int argc, char** argv, Options& options) {
             options.cpu_share = strtod(value, &end);
             if (end == value || *end || !isfinite(options.cpu_share) ||
                 options.cpu_share <= 0 || options.cpu_share >= 1) return false;
+        } else if (arg == "--adaptive") {
+            options.adaptive = true;
+        } else if (arg.rfind("--adaptive-", 0) == 0 && i + 1 < argc) {
+            adaptive_parameters = true;
+            auto& config = options.balance;
+            const char* value = argv[++i];
+            if (arg == "--adaptive-window") {
+                if (!parse_positive(value, config.window) || config.window < 2 ||
+                    config.window > AdaptiveConfig::capacity) return false;
+            } else if (arg == "--adaptive-max-interval") {
+                if (!parse_positive(value, config.max_interval)) return false;
+            } else {
+                char* end = nullptr;
+                double fraction = strtod(value, &end);
+                if (end == value || *end || !isfinite(fraction) || fraction < 0 || fraction > 1)
+                    return false;
+                if (arg == "--adaptive-threshold") config.threshold = fraction;
+                else if (arg == "--adaptive-smoothing" && fraction > 0) config.smoothing = fraction;
+                else if (arg == "--adaptive-max-step" && fraction > 0) config.max_step = fraction;
+                else return false;
+            }
         } else if (arg == "--verbose" || arg == "-v") {
             options.verbose = true;
         } else if (arg == "--auto-tune") {
@@ -113,6 +146,9 @@ static bool parse_options(int argc, char** argv, Options& options) {
     }
 
     bool hybrid = options.backend == Backend::Hybrid || options.backend == Backend::All;
+    if (adaptive_parameters && !options.adaptive) return false;
+    if (options.adaptive && !hybrid) return false;
+    if (options.adaptive && !partition_given) options.axis = Axis::Auto;
     int tuning_modes = options.auto_tune + options.sweep + (options.cpu_share > 0);
     if (!hybrid) return !partition_given && !options.diagnose && tuning_modes == 0;
     return options.n >= 2 && tuning_modes <= 1;
@@ -254,6 +290,8 @@ struct Partition {
 enum class Slice { Both, Cpu, Gpu };
 
 struct Timing {
+    int cpu_count = 0;
+    double adaptation = 0;
     double elapsed = 0;
     double cpu = 0;
     double gpu = 0;
@@ -261,6 +299,11 @@ struct Timing {
     double reduction = 0;
     double finish_gap = 0;
     bool gpu_timestamps = false;
+
+    double sync_residual() const {
+        double covered = cpu + gpu - overlap;
+        return max(0.0, elapsed - covered - reduction);
+    }
 
     void record_intervals(double start, double end, double cpu_start, double cpu_end,
                           double gpu_start, double gpu_end) {
@@ -452,6 +495,12 @@ static double median(vector<double> values) {
     return *middle;
 }
 
+static double p95(vector<double> values) {
+    auto rank = values.end() - values.size() / 20 - 1;
+    nth_element(values.begin(), rank, values.end());
+    return *rank;
+}
+
 struct Result {
     double best_ms = 0;
     double best_gflops = 0;
@@ -503,12 +552,23 @@ static int calibrate(Multiplication& operation, Slice slice, int minimum = 1) {
     return 0;
 }
 
+struct BalanceEvent {
+    size_t completed;
+    Adjustment change;
+};
+
 struct Series {
     Matrices& data;
     int cpu_count;
     Axis axis;
     const char* name;
-    Multiplication operation;
+    // MPS fixes the three dimensions at construction. Cache each visited
+    // shape while all entries continue to reference the same matrix buffers.
+    map<int, Multiplication> operations;
+    Multiplication* operation;
+    optional<Balancer> balancer;
+    vector<BalanceEvent> events;
+    size_t total_iterations = 0;
     bool verbose;
     vector<Timing> samples;
     double loop_seconds = 0;
@@ -516,14 +576,37 @@ struct Series {
 
     Series(Matrices& matrices, int count, const char* label, bool details, Axis direction = Axis::Rows)
         : data(matrices), cpu_count(count), axis(direction), name(label),
-          operation(data, count, direction), verbose(details) {}
+          operation(&operations.try_emplace(count, matrices, count, direction).first->second),
+          verbose(details) {}
+
+    void enable_adaptation(const Options& options) {
+        balancer.emplace(options.balance);
+        total_iterations = options.iterations;
+        samples.reserve(total_iterations);
+        // At most one event per check and at least two samples per change.
+        size_t checks_bound = 32 + total_iterations / options.balance.max_interval;
+        events.reserve(min(total_iterations / 2, checks_bound));
+    }
+
+    void rebalance(size_t completed, Timing& timing) {
+        double start = now_seconds();
+        Adjustment change;
+        bool valid = timing.gpu_timestamps && timing.elapsed > 0 && isfinite(timing.elapsed);
+        if (balancer->observe(completed, completed < total_iterations,
+                              data.n, cpu_count, timing.cpu, valid ? timing.gpu : 0, change)) {
+            cpu_count = change.next;
+            operation = &operations.try_emplace(cpu_count, data, cpu_count, axis).first->second;
+            events.push_back({completed, change});
+        }
+        timing.adaptation = now_seconds() - start;
+    }
 
     bool block(int count) {
         Timing warmup;
         data.poison_output(axis);
-        if (!operation.run(warmup) || !verify(data, cpu_count, axis, verbose)) return false;
+        if (!operation->run(warmup) || !verify(data, cpu_count, axis, verbose)) return false;
         if (samples.empty() && cpu_count == data.n && (data.n <= 32 || warmup.cpu < 0.0001)) {
-            repetitions = calibrate(operation, Slice::Both, data.n <= 8 ? 64 : 1);
+            repetitions = calibrate(*operation, Slice::Both, data.n <= 8 ? 64 : 1);
             if (!repetitions) return false;
         }
 
@@ -533,13 +616,15 @@ struct Series {
         data.poison_output(axis);
         double start = now_seconds();
         for (size_t i = first; i < samples.size(); ++i) {
-            if (!operation.run(samples[i], Slice::Both, repetitions)) return false;
+            if (!operation->run(samples[i], Slice::Both, repetitions)) return false;
+            samples[i].cpu_count = cpu_count;
+            if (balancer) rebalance(i + 1, samples[i]);
         }
         loop_seconds += now_seconds() - start;
         for (size_t i = first; i < samples.size(); ++i) {
             if (!valid_sample(samples[i])) return false;
         }
-        return verify(data, cpu_count, axis, verbose);
+        return verify(data, samples.back().cpu_count, axis, verbose);
     }
 
     bool check_changed_input() {
@@ -554,18 +639,71 @@ struct Series {
         flip();
         data.poison_output(axis);
         Timing check;
-        bool ok = operation.run(check) && verify(data, cpu_count, axis, verbose);
+        bool ok = operation->run(check) && verify(data, cpu_count, axis, verbose);
         flip();
         return ok;
+    }
+
+    void report_balance(const vector<double>& times) const {
+        int initial = samples.front().cpu_count;
+        int low = initial, high = initial;
+        double overhead = 0;
+        vector<double> imbalances, synchronization;
+        imbalances.reserve(samples.size());
+        synchronization.reserve(samples.size());
+        for (const Timing& sample : samples) {
+            overhead += sample.adaptation;
+            if (!sample.gpu_timestamps || sample.cpu <= 0) continue;
+            imbalances.push_back(100 * relative_imbalance(sample.cpu, sample.gpu));
+            synchronization.push_back(1000 * sample.sync_residual());
+        }
+        for (const auto& event : events) {
+            const auto& change = event.change;
+            low = min(low, change.next);
+            high = max(high, change.next);
+            double work = data.gflop() / data.n;
+            cout << "Rebalance after " << event.completed << ": CPU/GPU " << axis_name(axis)
+                 << " " << change.previous << "/" << data.n - change.previous
+                 << " -> " << change.next << "/" << data.n - change.next
+                 << " | median CPU/GPU " << change.cpu * 1000 << "/" << change.gpu * 1000
+                 << " ms | imbalance " << change.imbalance * 100 << "% | CPU/GPU "
+                 << work * change.previous / change.cpu << "/"
+                 << work * (data.n - change.previous) / change.gpu << " GFLOPS"
+                 << " | overhead " << 1e6 * samples[event.completed - 1].adaptation << " us\n";
+        }
+        if (balancer) {
+            cout << "Adaptive CPU/GPU " << axis_name(axis) << ": initial "
+                 << initial << "/" << data.n - initial << ", final "
+                 << cpu_count << "/" << data.n - cpu_count
+                 << " | CPU range " << 100.0 * low / data.n << "% to " << 100.0 * high / data.n
+                 << "%\nChecks: " << balancer->checks << "   Adjustments: " << events.size()
+                 << "   Adaptation overhead: " << overhead * 1000 << " ms ("
+                 << 100 * overhead / loop_seconds << "% of loop)\n";
+        }
+        cout << "P95 latency: " << p95(times) * 1000 << " ms   Loop GFLOPS (end-to-end): "
+             << data.gflop() * samples.size() / loop_seconds << "\n";
+        if (imbalances.empty()) {
+            cout << "Imbalance unavailable (no valid CPU/GPU intervals)\n";
+        } else {
+            cout << "Imbalance median/P95: " << median(imbalances) << "%/" << p95(imbalances)
+                 << "%   Median sync residual: " << median(synchronization) << " ms"
+                 << "   Valid intervals: " << imbalances.size() << "/" << samples.size() << "\n";
+        }
     }
 
     Result report() const {
         int iterations = static_cast<int>(samples.size());
         double cpu_share = static_cast<double>(cpu_count) / data.n;
+        if (balancer) {
+            double assigned = 0;
+            for (const auto& sample : samples) assigned += sample.cpu_count;
+            cpu_share = assigned / iterations / data.n;
+        }
         if (verbose) {
             cout << "\n=== " << name << " ===\n";
-            cout << "CPU/GPU " << axis_name(axis) << ": " << cpu_count << "/" << data.n - cpu_count
-                 << " (" << 100 * cpu_share << "% CPU)\n";
+            if (balancer) cout << "Mean CPU share: " << 100 * cpu_share << "%\n";
+            else cout << "CPU/GPU " << axis_name(axis) << ": " << cpu_count << "/" << data.n - cpu_count
+                      << " (" << 100 * cpu_share << "% CPU)\n";
             cout << "Products per sample: " << repetitions << "\n";
             cout << "\nBenchmarking (" << iterations << " iterations):\n";
             cout << "========================================\n";
@@ -576,18 +714,29 @@ struct Series {
         times.reserve(samples.size());
         for (int i = 0; i < iterations; ++i) {
             const Timing& timing = samples[i];
-            times.push_back(timing.elapsed);
+            double elapsed = timing.elapsed + timing.adaptation;
+            times.push_back(elapsed);
             if (axis == Axis::K) reductions.push_back(timing.reduction * 1000);
-            if (verbose && cpu_count > 0) cpu_times.push_back(timing.cpu);
-            if (verbose && timing.gpu_timestamps) gpu_times.push_back(timing.gpu);
+            // Normalize durations to the mean share for active throughput.
+            // Keep raw durations for overlap, gaps and the controller.
+            if (verbose && timing.cpu_count > 0)
+                cpu_times.push_back(timing.cpu * (cpu_share * data.n / timing.cpu_count));
+            if (verbose && timing.gpu_timestamps)
+                gpu_times.push_back(timing.gpu * ((1 - cpu_share) * data.n / (data.n - timing.cpu_count)));
             if (verbose) {
-                cout << "  Iteration " << i + 1 << ": " << timing.elapsed * 1000
-                     << " ms (" << gflop / timing.elapsed << " GFLOPS)";
+                cout << "  Iteration " << i + 1 << ": " << elapsed * 1000
+                     << " ms (" << gflop / elapsed << " GFLOPS)";
+                if (balancer) {
+                    cout << " CPU/GPU " << timing.cpu_count << "/" << data.n - timing.cpu_count;
+                    if (timing.gpu_timestamps)
+                        cout << " sync residual " << timing.sync_residual() * 1000 << " ms";
+                    if (axis == Axis::K) cout << " reduction " << timing.reduction * 1000 << " ms";
+                }
             }
             if (cpu_count > 0 && cpu_count < data.n && timing.gpu_timestamps && timing.cpu > 0) {
                 double percent = 100 * timing.overlap / min(timing.cpu, timing.gpu);
                 overlaps.push_back(percent);
-                concurrent.push_back(100 * timing.overlap / timing.elapsed);
+                concurrent.push_back(100 * timing.overlap / elapsed);
                 gaps.push_back(timing.finish_gap * 1000);
                 if (verbose) {
                     double covered = timing.cpu + timing.gpu - timing.overlap;
@@ -601,6 +750,8 @@ struct Series {
         }
 
         Result result(times, gflop);
+        if (balancer) result.sustained_gflops = gflop * iterations / loop_seconds;
+        if (cpu_count > 0 && cpu_count < data.n) report_balance(times);
         if (!reductions.empty())
             cout << "Median K reduction: " << median(reductions) << " ms\n";
         if (!verbose) {
@@ -635,14 +786,16 @@ struct Series {
             cout << "Loop GFLOPS: " << gflop * repetitions * iterations / loop_seconds << "\n";
         if (result.cpu_active_gflops > 0)
             cout << "CPU active GFLOPS: " << result.cpu_active_gflops
-                 << " (median " << cpu_time * 1000 << " ms)\n";
+                 << (balancer ? " (normalized median " : " (median ") << cpu_time * 1000 << " ms)\n";
         if (result.gpu_active_gflops > 0)
             cout << "GPU active GFLOPS: " << result.gpu_active_gflops
-                 << " (median " << gpu_time * 1000 << " ms)\n";
+                 << (balancer ? " (normalized median " : " (median ") << gpu_time * 1000 << " ms)\n";
         if (cpu_count > 0 && cpu_count < data.n) {
-            cout << "CPU/GPU contribution to aggregate median GFLOPS: "
-                 << result.median_gflops * cpu_share << " / "
-                 << result.median_gflops * (1 - cpu_share) << "\n";
+            if (!balancer) {
+                cout << "CPU/GPU contribution to aggregate median GFLOPS: "
+                     << result.median_gflops * cpu_share << " / "
+                     << result.median_gflops * (1 - cpu_share) << "\n";
+            }
             if (overlaps.size() == times.size()) {
                 cout << "Median execution overlap: " << median(overlap_ms)
                      << " ms (" << median(overlaps) << "% of shorter backend duration)\n";
@@ -714,9 +867,8 @@ static bool tune(Matrices& data, Axis axis, const Options& options, int& best_co
 
     auto balanced_count = [&](const Candidate& current) {
         if (current.cpu_elapsed <= 0 || current.gpu_elapsed <= 0) return current.count;
-        double cpu_rate = current.count / current.cpu_elapsed;
-        double gpu_rate = (data.n - current.count) / current.gpu_elapsed;
-        return share_to_count(data.n, cpu_rate / (cpu_rate + gpu_rate));
+        double fraction = balanced_fraction(data.n, current.count, current.cpu_elapsed, current.gpu_elapsed);
+        return share_to_count(data.n, fraction);
     };
 
     if (sweep) {
@@ -745,7 +897,7 @@ static bool tune(Matrices& data, Axis axis, const Options& options, int& best_co
         rank();
     }
 
-    const int step = data.n >= 512 ? 64 : 1;
+    const int step = partition_step(data.n);
     const int probes = sweep ? 3 : 1;
     const int passes = sweep ? 4 : 2;
     auto neighbors = [&](int target) {
@@ -943,8 +1095,10 @@ int main(int argc, char** argv) {
                 series.emplace_back(data, 0, "METAL", options.verbose);
             if (all || options.backend == Backend::Accelerate)
                 series.emplace_back(data, data.n, "ACCELERATE", options.verbose);
-            if (hybrid)
+            if (hybrid) {
                 series.emplace_back(data, cpu_count, "HYBRID", options.verbose, axis);
+                if (options.adaptive) series.back().enable_adaptation(options);
+            }
 
             int rounds = all ? min(3, options.iterations) : 1;
             for (int round = 0; round < rounds; ++round) {
@@ -965,7 +1119,7 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < results.size(); ++i)
                 results[i].print_row(series[i].name);
             if (all) print_comparison(results[0], results[1], results[2], options.verbose);
-            if (options.diagnose && !diagnose(data, axis, cpu_count, options.iterations)) return 1;
+            if (options.diagnose && !diagnose(data, axis, series.back().cpu_count, options.iterations)) return 1;
             return 0;
         } catch (const exception& error) {
             cerr << "Benchmark failed: " << error.what() << "\n";

@@ -65,10 +65,11 @@ sustained 5264.91 GFLOPS with 2176 CPU columns. Its command was
 | `--backend accelerate` | CPU only via `cblas_sgemm`. Accelerate selects the execution units, which may include AMX |
 | `--backend hybrid` | One product shared between CPU and GPU |
 | `--backend all` | Compare the three backends using the same inputs |
-| `--partition rows\|columns\|k\|auto` | Select the split axis or compare all three. Defaults to rows |
-| `--cpu-share F` | Fix the CPU fraction, strictly between 0 and 1 |
+| `--partition rows\|columns\|k\|auto` | Select the split axis or compare all three. Defaults to rows, or auto with `--adaptive` |
+| `--cpu-share F` | Set the CPU fraction, strictly between 0 and 1. Adaptive runs use it as the starting value |
 | `--auto-tune` | Search for a CPU fraction. This is the default for hybrid and all |
 | `--sweep` | Spend more time exploring a wider range of fractions |
+| `--adaptive` | Rebalance the selected hybrid partition during timed iterations |
 | `--diagnose` | After benchmarking, compare the chosen slices individually and concurrently |
 | `--verbose`, `-v` | Print detailed results and timing traces |
 | `--help`, `--version` | Show usage or version |
@@ -106,11 +107,94 @@ includes addition throughout. The reported benchmark runs separately
 after selection. For repeated measurements, reuse the printed axis and
 CPU share to skip selection.
 
+## Adaptive balancing
+
+```sh
+./macbench_fp32 8192 5000 --backend hybrid --partition auto --adaptive -v
+./macbench_fp32 8192 500 --backend all --adaptive --adaptive-window 20 --adaptive-max-interval 32
+```
+
+Without `--adaptive`, the initial split stays fixed. With it, the normal
+tuner selects the axis and starting fraction unless you specify them.
+Only the fraction can change after the first timed product. In `all` mode
+the controller persists across hybrid blocks. Isolated runs, verification,
+warm-up and tuning products never enter the window.
+
+| Option | Default | Range and meaning |
+| --- | ---: | --- |
+| `--adaptive-threshold` | 0.03 | 0 to 1. Trigger when relative imbalance exceeds this fraction |
+| `--adaptive-window` | 50 | 2 to 50 valid samples at the current split |
+| `--adaptive-max-interval` | 64 | Positive integer. Maximum spacing between checks |
+| `--adaptive-max-step` | 0.05 | Greater than 0 through 1. Maximum change in CPU fraction per update |
+| `--adaptive-smoothing` | 0.5 | Greater than 0 through 1. Fraction of the distance to the target |
+
+These options require `--adaptive`. Checks occur after products 2, 4, 8,
+16, 32, 64, 128, 192 and so on. For a custom cap the doubling sequence
+stops at the cap, then repeats at multiples of the cap. A cap of 5 gives
+2, 4, 5, 10, 15. A cap of 1 checks every product. A final scheduled check
+counts but cannot change the split after the last product.
+
+For at least two valid pairs, take the separate rolling medians C and G of
+SGEMM and GPU execution time. For a CPU assignment of m units out of n,
+the controller uses the following calculation on every axis.
+
+```text
+imbalance = abs(C - G) / max(C, G)
+cpu_rate  = m / C
+gpu_rate  = (n - m) / G
+target    = cpu_rate / (cpu_rate + gpu_rate)
+```
+
+Each unit represents 2n² useful FLOPs. The controller smooths the target,
+limits the step and rounds to the nearest permitted split (64-unit grid
+for n ≥ 512, single units otherwise). To prevent oscillation, reversing direction raises the threshold by half
+the smaller of the threshold and its distance to 1 (3% becomes 4.5%). The split stays unchanged when rounding would overshoot the step
+limit or offer no closer legal point. Small matrices can have no legal
+move. Invalid GPU timestamps skip a sample. The window resets after a move.
+
+Every change appears in the report with the completed product number,
+old and new CPU/GPU counts, pre-change medians, imbalance, estimated
+GFLOPS and measured overhead. Logs are buffered until measurement ends.
+The controller reuses shared buffers and caches MPS objects by split.
+A new shape may still incur first-use costs. The window can lag sudden
+changes, and equal execution times can still yield lower overall throughput
+if a different shape slows an engine or split-K reduction dominates.
+
+### Compare fixed and adaptive runs
+
+Use the same axis and exact starting share, power mode and background load.
+The example uses the M1 Pro split above. To reproduce the M4 example use
+`--partition k --cpu-share 0.25`. Alternate run order across repeated pairs.
+
+```sh
+compare_splits() {
+    ./macbench_fp32 "$1" "$2" --backend hybrid --partition columns --cpu-share 0.2734375
+    ./macbench_fp32 "$1" "$2" --backend hybrid --partition columns --cpu-share 0.2734375 --adaptive
+}
+compare_splits 8192 500
+compare_splits 8192 5000
+# Three 16384 × 16384 buffers use 3 GiB, plus 1 GiB for K or auto and framework workspace.
+compare_splits 16384 500
+```
+
+Compare **Loop GFLOPS (end-to-end)** across modes along with median GFLOPS,
+nearest-rank P95 latency, time CV, overlap, concurrent fraction and finish
+gap. Median/P95 imbalance summarize valid individual products. The sync
+residual is wall time outside the union of both compute intervals and
+the K addition. It also includes host submission and scheduling work.
+Adaptation overhead times sample ingestion, checks and any MPS setup on
+the host. Deferred device work appears in the next product. Event printing
+and post-run statistics are outside the measured loop. In verbose mode,
+active rates use durations normalized to the mean assigned fraction.
+Diagnostics use the final split.
+
 ## Reading the results
 
 - **Throughput** uses 2n³ useful operations per product. Median GFLOPS
   uses the upper-middle elapsed time for an even sample count. Sustained
-  GFLOPS divides total work by summed sample times. Time CV is the
+  GFLOPS divides total work by summed sample times for fixed runs. Adaptive
+  hybrid runs use full measured loop time for sustained GFLOPS and include
+  the controller in sample latencies. Time CV is the
   population standard deviation of durations divided by their mean.
 - **Speedup** compares hybrid median throughput with the faster isolated
   backend. **Efficiency** divides it by the sum of both isolated medians.
